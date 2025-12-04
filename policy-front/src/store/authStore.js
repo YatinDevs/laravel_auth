@@ -42,27 +42,46 @@ api.interceptors.response.use(
     console.log("✅ API Response Success:", {
       status: response.status,
       url: response.config.url,
-      data: response.data,
     });
-
-    // Check cookies after successful response
-    setTimeout(() => {
-      console.log("🍪 Cookies after response:", document.cookie);
-      checkCookieStatus();
-    }, 100);
-
     return response;
   },
-  (error) => {
+  async (error) => {
+    const originalRequest = error.config;
+
     console.error("❌ API Response Error:", {
       status: error.response?.status,
       message: error.response?.data?.error || error.message,
       url: error.config?.url,
     });
 
-    if (error.response?.status === 401) {
-      console.log("🔐 Unauthorized access detected");
-      // Don't redirect immediately - let components handle it
+    // If error is 401 and we haven't tried refreshing yet
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      console.log("🔄 Attempting token refresh...");
+
+      // Prevent infinite loops
+      originalRequest._retry = true;
+
+      try {
+        // Call refresh endpoint
+        await api.post("/refresh");
+
+        console.log("✅ Token refreshed, retrying original request");
+
+        // Retry the original request
+        return api(originalRequest);
+      } catch (refreshError) {
+        console.error("❌ Token refresh failed:", refreshError);
+
+        // If refresh fails, clear auth state
+        useAuthStore.getState().logout();
+
+        // Redirect to login if not already there
+        if (!window.location.pathname.includes("/login")) {
+          window.location.href = "/login";
+        }
+
+        return Promise.reject(refreshError);
+      }
     }
 
     return Promise.reject(error);

@@ -11,8 +11,6 @@ class SanctumCookieAuth
 {
     public function handle(Request $request, Closure $next): Response
     {
-       
-
         // Check if user is already authenticated
         if ($request->user()) {
             return $next($request);
@@ -20,6 +18,7 @@ class SanctumCookieAuth
 
         $user = null;
         $tokenRefreshed = false;
+        $newAccessToken = null;
 
         // Method 1: Check Access Token Cookie
         if ($accessToken = $request->cookie('access_token')) {
@@ -29,27 +28,35 @@ class SanctumCookieAuth
                 if ($this->isTokenValid($token)) {
                     $user = $token->tokenable;
                     auth()->setUser($user);
-                } 
-            } 
+                } else {
+                    // Access token is expired, try to refresh it
+                    $user = $this->attemptTokenRefresh($request);
+                    if ($user) {
+                        auth()->setUser($user);
+                        $tokenRefreshed = true;
+                        $newAccessToken = $user->newAccessToken;
+                    }
+                }
+            }
         }
 
-        // Method 2: Try to refresh using refresh token
+        // Method 2: If no access token, try refresh token directly
         if (!$user && ($refreshToken = $request->cookie('refresh_token'))) {
-            $user = $this->attemptTokenRefresh($refreshToken);
+            $user = $this->attemptTokenRefresh($request);
             if ($user) {
                 auth()->setUser($user);
                 $tokenRefreshed = true;
-            } 
+                $newAccessToken = $user->newAccessToken;
+            }
         }
 
         // Process the request
         $response = $next($request);
 
         // If token was refreshed, set the new access token cookie
-        if ($tokenRefreshed && isset($user->newAccessToken)) {
-            $response = $this->addTokenCookie($response, $user->newAccessToken);
+        if ($tokenRefreshed && $newAccessToken) {
+            $response = $this->addTokenCookie($response, $newAccessToken);
         }
-
 
         return $response;
     }
@@ -68,15 +75,22 @@ class SanctumCookieAuth
         return true;
     }
 
-    private function attemptTokenRefresh($refreshToken)
+    private function attemptTokenRefresh(Request $request)
     {
         try {
+            $refreshToken = $request->cookie('refresh_token');
+            
+            if (!$refreshToken) {
+                return null;
+            }
+
             $token = PersonalAccessToken::findToken($refreshToken);
             
             if (!$token) {
                 return null;
             }
 
+            // Verify this is a refresh token
             if (!$token->can('refresh')) {
                 return null;
             }
@@ -92,16 +106,16 @@ class SanctumCookieAuth
             // Revoke old access tokens
             $user->tokens()->where('name', 'access_token')->delete();
 
-            // Create new access token
-            $newAccessToken = $user->createToken('access_token', ['*'], now()->addMinutes(60))->plainTextToken;
+            // Create new access token (1 hour)
+            $newAccessToken = $user->createToken('access_token', ['*'], now()->addMinutes(1))->plainTextToken;
 
             // Store the new token on the user object temporarily
             $user->newAccessToken = $newAccessToken;
 
-
             return $user;
 
         } catch (\Exception $e) {
+            \Log::error('Token refresh failed: ' . $e->getMessage());
             return null;
         }
     }
@@ -109,17 +123,24 @@ class SanctumCookieAuth
     private function addTokenCookie($response, $token)
     {
         $isLocal = app()->environment('local');
+
+        \Log::debug('Setting access_token cookie', [
+        'domain' => $isLocal ? 'localhost' : null,
+        'secure' => $isLocal ? false : true,
+        'httpOnly' => true, // Changed to false for debugging
+        'sameSite' => $isLocal ? 'lax' : 'none'
+    ]);
         
         return $response->cookie(
             'access_token',
             $token,
-            60, // 60 minutes
+            1, // 60 minutes
             '/',
-            null, // domain - null for localhost
+            $isLocal ? 'localhost' : null, // domain
             $isLocal ? false : true, // secure
-            true,  // httpOnly
+            true, // httpOnly
             false,
-            $isLocal ? 'lax' : 'none' // sameSite
+            $isLocal ? 'lax' : 'none'
         );
     }
 }

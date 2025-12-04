@@ -43,7 +43,7 @@ class AuthController extends Controller
         $user->tokens()->delete();
         
         // Create access token (1 hour)
-        $accessToken = $user->createToken('access_token', ['*'], now()->addHour())->plainTextToken;
+        $accessToken = $user->createToken('access_token', ['*'], now()->addMinutes(1))->plainTextToken;
         
         // Create refresh token (7 days)
         $refreshToken = $user->createToken('refresh_token', ['refresh'], now()->addDays(7))->plainTextToken;
@@ -65,7 +65,7 @@ class AuthController extends Controller
         'path' => '/',
         'domain' => 'localhost', // Explicitly set to localhost
         'secure' => false, // false for HTTP in development
-        'httpOnly' => false, // false to allow JS access (for debugging)
+        'httpOnly' => true, // false to allow JS access (for debugging)
         'raw' => false,
         'sameSite' => 'lax' // or 'none' if issues persist
     ];
@@ -75,7 +75,7 @@ class AuthController extends Controller
     $accessCookie = cookie(
         'access_token',
         $accessToken,
-        60,
+        1,
         $cookieConfig['path'],
         $cookieConfig['domain'],
         $cookieConfig['secure'],
@@ -154,36 +154,72 @@ class AuthController extends Controller
     }
 
     public function checkAuth(Request $request): JsonResponse
-    {
-        try {
+{
+    try {
+        $user = null;
+        $accessToken = $request->cookie('access_token');
+        $refreshToken = $request->cookie('refresh_token');
+        
+        \Log::debug('checkAuth cookies', [
+            'has_access_token' => !empty($accessToken),
+            'has_refresh_token' => !empty($refreshToken),
+        ]);
+
+        // First try to authenticate with access token
+        if ($accessToken) {
+            $token = PersonalAccessToken::findToken($accessToken);
             
-            $user = $request->user();
+            if ($token) {
+                // Check if token is expired
+                if ($token->expires_at && $token->expires_at->isPast()) {
+                    \Log::debug('Access token expired, attempting refresh');
+                    // Token expired, try to refresh
+                    $user = $this->attemptTokenRefresh($request);
+                } else {
+                    \Log::debug('Access token valid');
+                    $user = $token->tokenable;
+                }
+            }
+        }
+        
+        // If no user yet and we have refresh token, try refresh
+        if (!$user && $refreshToken) {
+            \Log::debug('Trying refresh token');
+            $user = $this->attemptTokenRefresh($request);
+        }
+
+        if ($user) {
+            Auth::setUser($user);
             
-            // If not authenticated via middleware, try to authenticate via cookies
-            if (!$user) {
-                $accessToken = $request->cookie('access_token');
+            // Check if we generated a new token during refresh
+            if (isset($user->newAccessToken)) {
+                \Log::debug('New access token generated during checkAuth');
                 
-                if ($accessToken) {
-                    $token = PersonalAccessToken::findToken($accessToken);
-                    
-                    if ($token) {
-                        
-                        // Check if token is valid and not expired
-                        if ($token->expires_at && $token->expires_at->isPast()) {
-                        } else {
-                            $user = $token->tokenable;
-                            Auth::setUser($user);
-                        }
-                    }
-                } 
-            }
-
-            if (!$user) {
-                return response()->json([
-                    'authenticated' => false
+                $response = response()->json([
+                    'authenticated' => true,
+                    'user' => [
+                        'id' => $user->id,
+                        'name' => $user->name,
+                        'email' => $user->email,
+                        'role' => $user->role,
+                    ],
+                    'token_refreshed' => true // Add flag for debugging
                 ]);
+                
+                // Set the new access token cookie
+                return $response->cookie(
+                    'access_token',
+                    $user->newAccessToken,
+                    2,
+                    '/',
+                    'localhost',
+                    false,
+                    false, // Allow JS access
+                    false,
+                    'lax'
+                );
             }
-
+            
             return response()->json([
                 'authenticated' => true,
                 'user' => [
@@ -193,13 +229,140 @@ class AuthController extends Controller
                     'role' => $user->role,
                 ]
             ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'authenticated' => false
-            ]);
         }
+
+        return response()->json([
+            'authenticated' => false,
+            'message' => 'No valid authentication found'
+        ]);
+
+    } catch (\Exception $e) {
+        \Log::error('checkAuth error: ' . $e->getMessage());
+        return response()->json([
+            'authenticated' => false,
+            'error' => $e->getMessage()
+        ]);
     }
+}
+
+private function attemptTokenRefresh(Request $request)
+{
+    try {
+        $refreshToken = $request->cookie('refresh_token');
+        
+        if (!$refreshToken) {
+            \Log::debug('No refresh token found');
+            return null;
+        }
+
+        $token = PersonalAccessToken::findToken($refreshToken);
+        
+        if (!$token) {
+            \Log::debug('Refresh token not found in database');
+            return null;
+        }
+
+        // Verify this is a refresh token
+        if (!$token->can('refresh')) {
+            \Log::debug('Token does not have refresh ability');
+            return null;
+        }
+
+        $user = $token->tokenable;
+
+        // Check if refresh token is expired
+        if ($token->expires_at && $token->expires_at->isPast()) {
+            \Log::debug('Refresh token expired');
+            $token->delete();
+            return null;
+        }
+
+        // Revoke old access tokens
+        $user->tokens()->where('name', 'access_token')->delete();
+        
+        \Log::debug('Creating new access token');
+
+        // Create new access token (2 minutes)
+        $newAccessToken = $user->createToken('access_token', ['*'], now()->addMinutes(2))->plainTextToken;
+
+        // Store the new token on the user object temporarily
+        $user->newAccessToken = $newAccessToken;
+        
+        \Log::debug('New access token created');
+
+        return $user;
+
+    } catch (\Exception $e) {
+        \Log::error('Token refresh failed: ' . $e->getMessage());
+        return null;
+    }
+}
+
+    public function refresh(Request $request): JsonResponse
+{
+    try {
+        $refreshToken = $request->cookie('refresh_token');
+        
+        if (!$refreshToken) {
+            return response()->json([
+                'error' => 'No refresh token found'
+            ], Response::HTTP_UNAUTHORIZED);
+        }
+
+        $token = PersonalAccessToken::findToken($refreshToken);
+        
+        if (!$token) {
+            return response()->json([
+                'error' => 'Invalid refresh token'
+            ], Response::HTTP_UNAUTHORIZED);
+        }
+
+        if (!$token->can('refresh')) {
+            return response()->json([
+                'error' => 'Token cannot be used for refresh'
+            ], Response::HTTP_UNAUTHORIZED);
+        }
+
+        // Check if refresh token is expired
+        if ($token->expires_at && $token->expires_at->isPast()) {
+            $token->delete();
+            return response()->json([
+                'error' => 'Refresh token expired'
+            ], Response::HTTP_UNAUTHORIZED);
+        }
+
+        $user = $token->tokenable;
+
+        // Revoke old access tokens
+        $user->tokens()->where('name', 'access_token')->delete();
+
+        // Create new access token
+        $newAccessToken = $user->createToken('access_token', ['*'], now()->addMinutes(1))->plainTextToken;
+
+        $response = response()->json([
+            'message' => 'Token refreshed successfully'
+        ]);
+
+        // Set the new access token cookie
+        return $response->cookie(
+            'access_token',
+            $newAccessToken,
+            1,
+            '/',
+            'localhost',
+            false,
+            false,
+            false,
+            'lax'
+        );
+
+    } catch (\Exception $e) {
+        return response()->json([
+            'error' => 'Token refresh failed',
+            'message' => $e->getMessage()
+        ], Response::HTTP_INTERNAL_SERVER_ERROR);
+    }
+}
 
     /**
      * Get CSRF token for frontend
